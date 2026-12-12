@@ -52,6 +52,59 @@ function normalizeManga(manga, language) {
   };
 }
 
+function validMangaDexId(value) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+async function fetchMangaDex(url, fetchImpl) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const upstream = await fetchImpl(url, {
+      headers: { "User-Agent": "Global-Sofia-Manga-API/1.0" },
+      signal: controller.signal,
+    });
+    if (!upstream.ok) return { error: "upstream_error", status: 502 };
+    return { payload: await upstream.json() };
+  } catch (error) {
+    return {
+      error: error.name === "AbortError" ? "upstream_timeout" : "upstream_unavailable",
+      status: error.name === "AbortError" ? 504 : 502,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function sendUpstreamError(response, error) {
+  const messages = {
+    upstream_error: "Não foi possível consultar o catálogo de mangás.",
+    upstream_timeout: "A consulta ao catálogo demorou demais.",
+    upstream_unavailable: "Não foi possível conectar ao catálogo de mangás.",
+  };
+  jsonResponse(response, error.status, {
+    error: error.error,
+    message: messages[error.error],
+  });
+}
+
+function validLanguage(language) {
+  return /^[a-z]{2}(?:-[a-z]{2})?$/.test(language);
+}
+
+function parsePagination(requestUrl, defaultLimit) {
+  const limit = parseInteger(requestUrl.searchParams.get("limit"), defaultLimit, 1, MAX_LIMIT);
+  const offset = parseInteger(requestUrl.searchParams.get("offset"), 0, 0, 1_000_000);
+  return limit === null || offset === null ? null : { limit, offset };
+}
+
+function sendInvalidPagination(response) {
+  jsonResponse(response, 400, {
+    error: "invalid_pagination",
+    message: `limit deve estar entre 1 e ${MAX_LIMIT}; offset deve ser um inteiro não negativo.`,
+  });
+}
+
 export function createServer({ fetchImpl = globalThis.fetch } = {}) {
   return createHttpServer(async (request, response) => {
     if (request.method === "OPTIONS") {
@@ -69,8 +122,106 @@ export function createServer({ fetchImpl = globalThis.fetch } = {}) {
       jsonResponse(response, 200, { status: "ok" });
       return;
     }
-    if (requestUrl.pathname !== "/api/mangas") {
+
+    const chaptersMatch = requestUrl.pathname.match(/^\/api\/mangas\/([^/]+)\/chapters$/);
+    const pagesMatch = requestUrl.pathname.match(/^\/api\/chapters\/([^/]+)\/pages$/);
+    const isMangaSearch = requestUrl.pathname === "/api/mangas";
+    if (!isMangaSearch && !chaptersMatch && !pagesMatch) {
       jsonResponse(response, 404, { error: "not_found" });
+      return;
+    }
+
+    if (chaptersMatch && !validMangaDexId(chaptersMatch[1])) {
+      jsonResponse(response, 400, { error: "invalid_manga_id" });
+      return;
+    }
+    if (pagesMatch && !validMangaDexId(pagesMatch[1])) {
+      jsonResponse(response, 400, { error: "invalid_chapter_id" });
+      return;
+    }
+
+    if (chaptersMatch) {
+      const language = requestUrl.searchParams.get("language") || DEFAULT_LANGUAGE;
+      if (!validLanguage(language)) {
+        jsonResponse(response, 400, { error: "invalid_language", message: "language deve ser um código como pt-br ou en." });
+        return;
+      }
+      const pagination = parsePagination(requestUrl, 100);
+      if (!pagination) {
+        sendInvalidPagination(response);
+        return;
+      }
+      const upstreamUrl = new URL(`${MANGADEX_API}/manga/${encodeURIComponent(chaptersMatch[1])}/feed`);
+      upstreamUrl.searchParams.set("limit", String(pagination.limit));
+      upstreamUrl.searchParams.set("offset", String(pagination.offset));
+      upstreamUrl.searchParams.append("translatedLanguage[]", language);
+      upstreamUrl.searchParams.append("includes[]", "scanlation_group");
+      upstreamUrl.searchParams.set("order[chapter]", "asc");
+      const result = await fetchMangaDex(upstreamUrl, fetchImpl);
+      if (result.error) {
+        sendUpstreamError(response, result);
+        return;
+      }
+
+      jsonResponse(response, 200, {
+        data: (result.payload.data || []).map((chapter) => {
+          const attributes = chapter.attributes || {};
+          const group = (chapter.relationships || []).find(
+            (relationship) => relationship.type === "scanlation_group",
+          );
+          return {
+            id: chapter.id,
+            chapter: attributes.chapter || null,
+            volume: attributes.volume || null,
+            title: attributes.title || "",
+            pages: attributes.pages || 0,
+            translatedLanguage: attributes.translatedLanguage || language,
+            publishedAt: attributes.publishAt || null,
+            scanlationGroup: group?.attributes?.name || null,
+          };
+        }),
+        ...pagination,
+        total: result.payload.total ?? null,
+        language,
+      });
+      return;
+    }
+
+    if (pagesMatch) {
+      const quality = requestUrl.searchParams.get("quality") || "full";
+      if (!["full", "data-saver"].includes(quality)) {
+        jsonResponse(response, 400, {
+          error: "invalid_quality",
+          message: "quality deve ser full ou data-saver.",
+        });
+        return;
+      }
+      const result = await fetchMangaDex(
+        `${MANGADEX_API}/at-home/server/${encodeURIComponent(pagesMatch[1])}`,
+        fetchImpl,
+      );
+      if (result.error) {
+        sendUpstreamError(response, result);
+        return;
+      }
+      const chapter = result.payload.chapter || {};
+      const files = quality === "data-saver" ? chapter.dataSaver : chapter.data;
+      if (!result.payload.baseUrl || !chapter.hash || !Array.isArray(files)) {
+        jsonResponse(response, 502, {
+          error: "invalid_upstream_response",
+          message: "O catálogo retornou páginas inválidas para este capítulo.",
+        });
+        return;
+      }
+      const directory = quality === "data-saver" ? "data-saver" : "data";
+      jsonResponse(response, 200, {
+        chapterId: pagesMatch[1],
+        quality,
+        pages: files.map((file) => ({
+          file,
+          url: `${result.payload.baseUrl}/${directory}/${encodeURIComponent(chapter.hash)}/${encodeURIComponent(file)}`,
+        })),
+      });
       return;
     }
 
@@ -81,24 +232,20 @@ export function createServer({ fetchImpl = globalThis.fetch } = {}) {
     }
 
     const language = requestUrl.searchParams.get("language") || DEFAULT_LANGUAGE;
-    if (!/^[a-z]{2}(?:-[a-z]{2})?$/.test(language)) {
+    if (!validLanguage(language)) {
       jsonResponse(response, 400, { error: "invalid_language", message: "language deve ser um código como pt-br ou en." });
       return;
     }
 
-    const limit = parseInteger(requestUrl.searchParams.get("limit"), 20, 1, MAX_LIMIT);
-    const offset = parseInteger(requestUrl.searchParams.get("offset"), 0, 0, 1_000_000);
-    if (limit === null || offset === null) {
-      jsonResponse(response, 400, {
-        error: "invalid_pagination",
-        message: `limit deve estar entre 1 e ${MAX_LIMIT}; offset deve ser um inteiro não negativo.`,
-      });
+    const pagination = parsePagination(requestUrl, 20);
+    if (!pagination) {
+      sendInvalidPagination(response);
       return;
     }
 
     const upstreamUrl = new URL(`${MANGADEX_API}/manga`);
-    upstreamUrl.searchParams.set("limit", String(limit));
-    upstreamUrl.searchParams.set("offset", String(offset));
+    upstreamUrl.searchParams.set("limit", String(pagination.limit));
+    upstreamUrl.searchParams.set("offset", String(pagination.offset));
     upstreamUrl.searchParams.append("includes[]", "cover_art");
     upstreamUrl.searchParams.append("availableTranslatedLanguage[]", language);
     upstreamUrl.searchParams.set(
@@ -107,44 +254,17 @@ export function createServer({ fetchImpl = globalThis.fetch } = {}) {
     );
     if (query) upstreamUrl.searchParams.set("title", query);
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const upstream = await fetchImpl(upstreamUrl, {
-        headers: { "User-Agent": "Global-Sofia-Manga-API/1.0" },
-        signal: controller.signal,
-      });
-      if (!upstream.ok) {
-        jsonResponse(response, 502, {
-          error: "upstream_error",
-          message: "Não foi possível consultar o catálogo de mangás.",
-        });
-        return;
-      }
-
-      const payload = await upstream.json();
-      jsonResponse(response, 200, {
-        data: (payload.data || []).map((manga) => normalizeManga(manga, language)),
-        limit,
-        offset,
-        total: payload.total ?? null,
-        language,
-      });
-    } catch (error) {
-      if (error.name === "AbortError") {
-        jsonResponse(response, 504, {
-          error: "upstream_timeout",
-          message: "A consulta ao catálogo demorou demais.",
-        });
-        return;
-      }
-      jsonResponse(response, 502, {
-        error: "upstream_unavailable",
-        message: "Não foi possível conectar ao catálogo de mangás.",
-      });
-    } finally {
-      clearTimeout(timeout);
+    const result = await fetchMangaDex(upstreamUrl, fetchImpl);
+    if (result.error) {
+      sendUpstreamError(response, result);
+      return;
     }
+    jsonResponse(response, 200, {
+      data: (result.payload.data || []).map((manga) => normalizeManga(manga, language)),
+      ...pagination,
+      total: result.payload.total ?? null,
+      language,
+    });
   });
 }
 
